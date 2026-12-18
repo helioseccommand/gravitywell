@@ -253,8 +253,11 @@ impl PolicyBlob {
     }
 }
 
-/// Validates that `host` is either a dot-separated ASCII hostname (optional trailing dot)
-/// or an IP literal without zone indices, NUL bytes, or control characters.
+const MAX_DNS_NAME_BYTES: usize = 253;
+const MAX_DNS_LABEL_BYTES: usize = 63;
+
+/// Validates that `host` is either a dot-separated ASCII hostname (optional trailing dot,
+/// RFC 1035/1123 length limits) or an IP literal without zone indices, NUL bytes, or control characters.
 #[must_use]
 pub fn valid_target_host(host: &str) -> bool {
     if host.is_empty() {
@@ -262,13 +265,16 @@ pub fn valid_target_host(host: &str) -> bool {
     }
     let trimmed = host.strip_suffix('.').unwrap_or(host);
     if !trimmed.is_empty()
+        && trimmed.len() <= MAX_DNS_NAME_BYTES
         && trimmed.split('.').all(|label| {
-            !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            !label.is_empty()
+                && label.len() <= MAX_DNS_LABEL_BYTES
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
     {
         return true;
     }
-    if !host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+    if host.len() > 45 || !host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
         return false;
     }
     host.parse::<IpAddr>().is_ok()
@@ -277,24 +283,45 @@ pub fn valid_target_host(host: &str) -> bool {
 /// Escapes control and non-ASCII bytes in Python `unicode_escape` style for safe audit logging.
 #[must_use]
 pub fn escape_host_for_log(host: &str) -> String {
-    let mut out = String::with_capacity(host.len());
+    escape_host_for_log_bounded(host, usize::MAX)
+}
+
+/// Escapes control and non-ASCII bytes in Python `unicode_escape` style, capping output at
+/// `max_bytes` (with a trailing `...` when truncated) without allocating proportional to unbounded input.
+#[must_use]
+pub fn escape_host_for_log_bounded(host: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(host.len().min(max_bytes));
+    let mut token = String::with_capacity(10);
     for ch in host.chars() {
+        token.clear();
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            ' '..='~' => out.push(ch),
+            '\\' => token.push_str("\\\\"),
+            '\t' => token.push_str("\\t"),
+            '\n' => token.push_str("\\n"),
+            '\r' => token.push_str("\\r"),
+            ' '..='~' => token.push(ch),
             c if u32::from(c) <= 0xff => {
-                let _ = write!(out, "\\x{:02x}", u32::from(c));
+                let _ = write!(token, "\\x{:02x}", u32::from(c));
             }
             c if u32::from(c) <= 0xffff => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                let _ = write!(token, "\\u{:04x}", u32::from(c));
             }
             c => {
-                let _ = write!(out, "\\U{:08x}", u32::from(c));
+                let _ = write!(token, "\\U{:08x}", u32::from(c));
             }
         }
+        if out.len().saturating_add(token.len()) > max_bytes {
+            let suffix = "...";
+            if max_bytes >= suffix.len() {
+                let keep = out.floor_char_boundary(max_bytes.saturating_sub(suffix.len()));
+                out.truncate(keep);
+                out.push_str(suffix);
+            } else {
+                out.clear();
+            }
+            break;
+        }
+        out.push_str(&token);
     }
     out
 }

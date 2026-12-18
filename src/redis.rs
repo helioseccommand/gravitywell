@@ -4,9 +4,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    CANCEL_PREFIX, COUNTER_PREFIX, DENIALS_PREFIX, EGRESS_CAP_MARKER, EVENTS_PREFIX, LogLevel, MAX_HEADER_LINE_BYTES,
-    POLICY_PREFIX, STREAM_TTL_SECS, log_line,
+    CANCEL_PREFIX, COUNTER_PREFIX, DENIALS_PREFIX, EGRESS_CAP_MARKER, EVENTS_PREFIX, LogLevel, MAX_EVENT_HOST_BYTES,
+    MAX_EVENT_REASON_BYTES, MAX_HEADER_LINE_BYTES, MAX_RUN_ID_BYTES, POLICY_PREFIX, STREAM_TTL_SECS, log_line,
 };
+use crate::policy::escape_host_for_log_bounded;
 use crate::{MeterClass, counter_suffix};
 
 const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -130,7 +131,7 @@ pub struct EgressEvent {
 pub trait RedisStore: Send + Sync {
     fn get_policy(&self, run_id: &str) -> Result<Option<String>, String>;
     fn record_event(&self, event: &EgressEvent);
-    fn incr_bytes(&self, run_id: &str, meter: MeterClass, delta: u64) -> u64;
+    fn incr_bytes(&self, run_id: &str, meter: MeterClass, delta: u64) -> Result<u64, String>;
     fn bytes_used(&self, run_id: &str, meter: MeterClass) -> u64;
     fn trip_byte_cap(&self, run_id: &str);
 }
@@ -397,6 +398,9 @@ impl RedisStore for RespClient {
         let counter_key = format!("{COUNTER_PREFIX}{}:{suffix}", event.run_id);
         let total_bytes = event.sent.saturating_add(event.received);
 
+        let host = truncate_utf8(&event.host, MAX_EVENT_HOST_BYTES);
+        let reason = truncate_utf8(&event.reason, MAX_EVENT_REASON_BYTES);
+
         let mut buf = Vec::with_capacity(512);
         let mut count = 3usize;
         encode_cmd(
@@ -410,11 +414,11 @@ impl RedisStore for RespClient {
                 b"decision",
                 event.decision.as_bytes(),
                 b"host",
-                event.host.as_bytes(),
+                host.as_bytes(),
                 b"port",
                 port_str.as_bytes(),
                 b"reason",
-                event.reason.as_bytes(),
+                reason.as_bytes(),
                 b"bytes_sent",
                 sent_str.as_bytes(),
                 b"bytes_received",
@@ -447,16 +451,17 @@ impl RedisStore for RespClient {
         }
     }
 
-    fn incr_bytes(&self, run_id: &str, meter: MeterClass, delta: u64) -> u64 {
+    fn incr_bytes(&self, run_id: &str, meter: MeterClass, delta: u64) -> Result<u64, String> {
         let key = format!("{COUNTER_PREFIX}{run_id}:{}", meter.redis_suffix());
         let delta_str = delta.to_string();
         match self.run_once(|conn| conn.command(&[b"INCRBY", key.as_bytes(), delta_str.as_bytes()])) {
-            Ok(RespValue::Int(n)) => u64::try_from(n).unwrap_or(0),
-            Ok(RespValue::Bulk(s) | RespValue::Simple(s)) => s.parse::<u64>().unwrap_or(0),
-            Ok(RespValue::Null | RespValue::Array) => 0,
+            Ok(RespValue::Int(n)) => Ok(u64::try_from(n).unwrap_or(0)),
+            Ok(RespValue::Bulk(s) | RespValue::Simple(s)) => Ok(s.parse::<u64>().unwrap_or(0)),
+            Ok(RespValue::Null | RespValue::Array) => Err("unexpected RESP reply for INCRBY".to_owned()),
             Err(err) => {
-                log_line(LogLevel::Debug, &format!("failed to publish relayed bytes for run {run_id}: {err}"));
-                0
+                let safe_id = escape_host_for_log_bounded(run_id, MAX_RUN_ID_BYTES);
+                log_line(LogLevel::Debug, &format!("failed to publish relayed bytes for run {safe_id}: {err}"));
+                Err(err)
             }
         }
     }
@@ -477,4 +482,12 @@ impl RedisStore for RespClient {
             conn.command(&[b"SETEX", key.as_bytes(), ttl_str.as_bytes(), EGRESS_CAP_MARKER.as_bytes()])
         });
     }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let end = s.floor_char_boundary(max_bytes);
+    s.get(0..end).unwrap_or("")
 }

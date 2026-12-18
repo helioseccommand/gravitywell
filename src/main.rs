@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use gravitywell::config::{Config, LogLevel, log_line};
-use gravitywell::metrics::{Metrics, spawn_metrics_server};
+use gravitywell::metrics::{Metrics, spawn_metrics_server_with_cidrs};
 use gravitywell::policy::SystemResolver;
 use gravitywell::proxy::{ProxyState, SystemDialer, run_proxy_server};
 use gravitywell::redis::RespClient;
@@ -67,9 +67,9 @@ fn run_daemon() -> ExitCode {
         }
     };
     let metrics = Arc::new(Metrics::new());
-    let metrics_addr = SocketAddr::from(([0, 0, 0, 0], config.metrics_port));
-    match spawn_metrics_server(metrics_addr, Arc::clone(&metrics)) {
-        Ok((bound, _handle)) => log_line(LogLevel::Info, &format!("metrics on :{port}", port = bound.port())),
+    let metrics_addr = SocketAddr::new(config.metrics_bind, config.metrics_port);
+    match spawn_metrics_server_with_cidrs(metrics_addr, Arc::clone(&metrics), config.metrics_allow_cidrs.clone()) {
+        Ok((bound, _handle)) => log_line(LogLevel::Info, &format!("metrics on {bound}")),
         Err(err) => {
             eprintln!("gravitywell failed to bind metrics listener on {metrics_addr}: {err}");
             return ExitCode::FAILURE;

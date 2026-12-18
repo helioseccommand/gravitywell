@@ -6,6 +6,7 @@ pub mod policy;
 pub mod proxy;
 pub mod redis;
 pub mod slots;
+pub mod sni;
 pub mod socks5;
 
 use std::collections::BTreeSet;
@@ -19,7 +20,7 @@ use mesosphere::normalize_host;
 
 pub use config::parse_model_grants;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MeterClass {
     Egress,
     Internal,

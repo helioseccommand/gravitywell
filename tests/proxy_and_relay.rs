@@ -18,12 +18,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gravitywell::auth::sha256_hex;
-use gravitywell::config::Config;
-use gravitywell::metrics::{Metrics, spawn_metrics_server};
-use gravitywell::policy::Resolver;
+use gravitywell::config::{Config, MAX_EVENT_HOST_BYTES, MAX_EVENT_REASON_BYTES};
+use gravitywell::metrics::{Metrics, spawn_metrics_server, spawn_metrics_server_with_cidrs};
+use gravitywell::policy::{IpCidr, Resolver};
 use gravitywell::proxy::{Dialer, ProxyState, spawn_proxy_server};
 use gravitywell::redis::{EgressEvent, RedisStore, RespClient};
 use gravitywell::slots::RunSlotMap;
+use gravitywell::sni::{InspectDecision, TunnelInspector};
 use gravitywell::socks5::socks5_connect;
 use gravitywell::{MeterClass, counter_suffix, run_healthcheck};
 
@@ -81,11 +82,11 @@ impl RedisStore for FakeRedis {
         }
     }
 
-    fn incr_bytes(&self, run_id: &str, meter: MeterClass, delta: u64) -> u64 {
+    fn incr_bytes(&self, run_id: &str, meter: MeterClass, delta: u64) -> Result<u64, String> {
         let mut c = self.counters.lock().unwrap();
         let entry = c.entry(format!("{run_id}:{}", meter.redis_suffix())).or_insert(0);
         *entry += delta;
-        *entry
+        Ok(*entry)
     }
 
     fn bytes_used(&self, run_id: &str, meter: MeterClass) -> u64 {
@@ -615,7 +616,7 @@ fn resp_client_executes_auth_select_and_commands() {
 
     let client = RespClient::new(&format!("redis://user:pw@127.0.0.1:{port}/3"), 2000, 5000).unwrap();
     assert_eq!(client.get_policy("r1").unwrap().as_deref(), Some("hello-world"));
-    assert_eq!(client.incr_bytes("r1", MeterClass::Model, 42), 42);
+    assert_eq!(client.incr_bytes("r1", MeterClass::Model, 42).unwrap(), 42);
     client.trip_byte_cap("r1");
     client.record_event(&EgressEvent {
         run_id: "r1".to_owned(),
@@ -1079,4 +1080,341 @@ fn metrics_server_serves_concurrent_requests_without_blocking() {
     assert!(body.contains("HTTP/1.1 200 OK"));
     assert!(body.contains(r#"agent_egress_requests_total{decision="allowed",component="http"} 1"#));
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn f1_per_ip_and_pre_auth_slots_prevent_global_lockout() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = upstream.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in upstream.incoming().flatten() {
+            thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = [0u8; 16];
+                let _ = s.read(&mut buf);
+                thread::sleep(Duration::from_millis(500));
+            });
+        }
+    });
+
+    // Per-IP cap drops excess idle connections without blocking accept or consuming global slots.
+    let mut cfg = Config::default();
+    cfg.max_connections = 4;
+    cfg.max_pre_auth_connections = 4;
+    cfg.max_connections_per_ip = 2;
+    cfg.header_read_timeout = Duration::from_secs(5);
+    let redis = Arc::new(FakeRedis::default());
+    redis.set_policy("r1", "tok", None, r#"{"mode":"public_only"}"#);
+    let dialer = Arc::new(RedirectDialer { target: Some(up_addr), dialed: Mutex::new(Vec::new()), fail_msg: None });
+    let state = Arc::new(ProxyState::new(
+        cfg,
+        Arc::clone(&redis) as Arc<dyn RedisStore>,
+        Arc::new(FixedResolver(vec!["93.184.216.34".parse().unwrap()])),
+        dialer,
+        Arc::new(Metrics::new()),
+    ));
+    let (addr, _) = spawn_proxy_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&state)).unwrap();
+
+    let idle1 = TcpStream::connect(addr).unwrap();
+    let idle2 = TcpStream::connect(addr).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(state.global_slots.available(), 4, "unauth connections must not hold global slots");
+    assert_eq!(state.pre_auth_slots.available(), 2);
+
+    // 3rd connection from the same IP is dropped promptly.
+    let mut extra = TcpStream::connect(addr).unwrap();
+    extra.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let mut buf = [0u8; 16];
+    assert_eq!(extra.read(&mut buf).unwrap_or(0), 0);
+    drop((idle1, idle2));
+    thread::sleep(Duration::from_millis(30));
+
+    // Exhausting global_slots returns 503 to the next authenticated client without stalling accept.
+    let mut cfg2 = Config::default();
+    cfg2.max_connections = 1;
+    cfg2.max_pre_auth_connections = 4;
+    cfg2.max_connections_per_ip = 8;
+    cfg2.run_slot_wait = Duration::from_millis(50);
+    let (addr2, _, _) = spawn_test_proxy(cfg2, Arc::clone(&redis), &["93.184.216.34"], Some(up_addr), None);
+    let mut held = TcpStream::connect(addr2).unwrap();
+    write!(held, "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r1", "tok"))
+        .unwrap();
+    assert!(String::from_utf8_lossy(&read_until_double_crlf(&mut held)).starts_with("HTTP/1.1 200 "));
+    let mut overflow = TcpStream::connect(addr2).unwrap();
+    write!(overflow, "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r1", "tok"))
+        .unwrap();
+    assert!(read_all_str(overflow).starts_with("HTTP/1.1 503 "));
+}
+
+#[test]
+fn f2_concurrent_tunnels_share_byte_cap_and_trip_cancel() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = upstream.local_addr().unwrap();
+    let total_rx = Arc::new(AtomicUsize::new(0));
+    let rx_clone = Arc::clone(&total_rx);
+    thread::spawn(move || {
+        for stream in upstream.incoming().flatten() {
+            let rx = Arc::clone(&rx_clone);
+            thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = [0u8; 256];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            rx.fetch_add(n, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.meter_flush_bytes = 1024 * 1024;
+    cfg.max_connections_per_run = 24;
+    cfg.max_connections_per_ip = 32;
+    let redis = Arc::new(FakeRedis::default());
+    redis.set_policy(
+        "r1",
+        "tok",
+        Some(100),
+        r#"{"mode":"allowlist","allowed_domains":["example.com"],"allowed_ports":[443]}"#,
+    );
+    let (addr, _, _) = spawn_test_proxy(cfg, Arc::clone(&redis), &["93.184.216.34"], Some(up_addr), None);
+
+    // Open 16 concurrent tunnels; each sends 10 bytes (well below 100-byte cap and 1 MiB flush).
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        let mut c = TcpStream::connect(addr).unwrap();
+        write!(c, "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r1", "tok"))
+            .unwrap();
+        assert!(String::from_utf8_lossy(&read_until_double_crlf(&mut c)).starts_with("HTTP/1.1 200 "));
+        clients.push(c);
+    }
+    for mut c in clients {
+        let _ = c.write_all(&[b'x'; 10]);
+        let _ = c.shutdown(Shutdown::Write);
+        let _ = read_all_str(c);
+    }
+    thread::sleep(Duration::from_millis(80));
+
+    assert!(total_rx.load(Ordering::SeqCst) <= 100, "received {} > 100", total_rx.load(Ordering::SeqCst));
+    assert_eq!(redis.cancels.lock().unwrap().get("r1").map(String::as_str), Some("egress_cap"));
+    assert_eq!(redis.counter("r1:bytes"), 100);
+}
+
+#[test]
+fn f3_total_header_bytes_limit_returns_431() {
+    let redis = Arc::new(FakeRedis::default());
+    redis.set_policy("r1", "tok", None, r#"{"mode":"public_only"}"#);
+    let (addr, dialer, _) = spawn_test_proxy(Config::default(), redis, &["93.184.216.34"], None, None);
+
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.write_all(b"GET http://example.com/ HTTP/1.1\r\n").unwrap();
+    let val = "v".repeat(20_000);
+    for i in 0..4 {
+        let _ = write!(c, "X-Big-{i}: {val}\r\n");
+    }
+    let _ = c.write_all(b"\r\n");
+    assert!(read_all_str(c).starts_with("HTTP/1.1 431 "));
+    assert!(dialer.dialed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn f5_redis_event_truncates_oversized_host_and_reason_and_rejects_long_scheme() {
+    // Wire truncation in RespClient::record_event.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen_clone = Arc::clone(&seen);
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let count: usize = line.trim().trim_start_matches('*').parse().unwrap();
+        for _ in 0..count {
+            let mut len_line = String::new();
+            reader.read_line(&mut len_line).unwrap();
+            let len: usize = len_line.trim().trim_start_matches('$').parse().unwrap();
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).unwrap();
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).unwrap();
+            seen_clone.lock().unwrap().push(buf);
+        }
+        let _ = writer.write_all(b"$3\r\n1-0\r\n:1\r\n:1\r\n");
+    });
+
+    let client = RespClient::new(&format!("redis://127.0.0.1:{port}/0"), 2000, 5000).unwrap();
+    client.record_event(&EgressEvent {
+        run_id: "r1".to_owned(),
+        decision: "blocked".to_owned(),
+        host: "h".repeat(10_000),
+        port: 443,
+        reason: "r".repeat(10_000),
+        sent: 0,
+        received: 0,
+        internal: false,
+        component: "http".to_owned(),
+    });
+    let args = seen.lock().unwrap();
+    let host_idx = args.iter().position(|a| a == b"host").unwrap() + 1;
+    let reason_idx = args.iter().position(|a| a == b"reason").unwrap() + 1;
+    assert_eq!(args[host_idx].len(), MAX_EVENT_HOST_BYTES);
+    assert_eq!(args[reason_idx].len(), MAX_EVENT_REASON_BYTES);
+
+    // Oversized scheme returns 400 and does not record a huge denial reason.
+    let redis = Arc::new(FakeRedis::default());
+    redis.set_policy("r1", "tok", None, r#"{"mode":"allowlist","allowed_schemes":["http"]}"#);
+    let (addr, _, _) = spawn_test_proxy(Config::default(), Arc::clone(&redis), &["93.184.216.34"], None, None);
+    let mut c = TcpStream::connect(addr).unwrap();
+    write!(
+        c,
+        "GET {}://example.com/ HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
+        "a".repeat(64),
+        basic_auth("r1", "tok")
+    )
+    .unwrap();
+    assert!(read_all_str(c).starts_with("HTTP/1.1 400 "));
+    assert!(redis.denials.lock().unwrap().is_empty());
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn build_client_hello(sni: &str) -> Vec<u8> {
+    let name = sni.as_bytes();
+    let mut sni_ext = Vec::new();
+    let list_len = (3 + name.len()) as u16;
+    sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    sni_ext.extend_from_slice(&(2 + list_len).to_be_bytes());
+    sni_ext.extend_from_slice(&list_len.to_be_bytes());
+    sni_ext.push(0x00);
+    sni_ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    sni_ext.extend_from_slice(name);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+    body.extend_from_slice(&[0x11; 32]); // random
+    body.push(0); // session id len
+    body.extend_from_slice(&2u16.to_be_bytes()); // cipher suites len
+    body.extend_from_slice(&[0x13, 0x01]);
+    body.extend_from_slice(&[1, 0]); // compression
+    body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&sni_ext);
+
+    let mut hs = Vec::new();
+    hs.push(0x01); // ClientHello
+    let hs_len = body.len() as u32;
+    hs.extend_from_slice(&[(hs_len >> 16) as u8, (hs_len >> 8) as u8, hs_len as u8]);
+    hs.extend_from_slice(&body);
+    hs
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn wrap_tls_record(payload: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(5 + payload.len());
+    rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+    rec.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    rec.extend_from_slice(payload);
+    rec
+}
+
+#[test]
+fn f6_connect_inspector_blocks_sni_and_host_mismatch_including_fragmented() {
+    let hs_ok = build_client_hello("EXAMPLE.COM.");
+    let mut insp = TunnelInspector::new("example.com");
+    let rec_ok = wrap_tls_record(&hs_ok);
+    assert_eq!(insp.feed(&rec_ok[..10]), InspectDecision::NeedMore);
+    assert_eq!(insp.feed(&rec_ok[10..]), InspectDecision::Allow);
+    assert_eq!(insp.take_buffer(), rec_ok);
+
+    // Fragmented TLS records with mismatched SNI.
+    let hs_bad = build_client_hello("evil.cdn.example");
+    let mid = hs_bad.len() / 2;
+    let mut frag = wrap_tls_record(&hs_bad[..mid]);
+    frag.extend_from_slice(&wrap_tls_record(&hs_bad[mid..]));
+    let mut insp_bad = TunnelInspector::new("example.com");
+    assert_eq!(insp_bad.feed(&frag), InspectDecision::Reject("TLS SNI does not match CONNECT host"));
+
+    // Duplicate Host header and truncated SNI extension are rejected.
+    let mut insp_dup = TunnelInspector::new("example.com");
+    assert_eq!(
+        insp_dup.feed(b"GET / HTTP/1.1\r\nHost: example.com\r\nHost: evil.example\r\n\r\n"),
+        InspectDecision::Reject("multiple HTTP Host headers inside CONNECT")
+    );
+    let mut insp_trunc = TunnelInspector::new("example.com");
+    let mut trunc_body = vec![0x03, 0x03];
+    trunc_body.extend_from_slice(&[0x11; 32]);
+    trunc_body.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0, 0, 4, 0, 0, 0, 0]);
+    let mut trunc_hs = vec![0x01, 0, 0, u8::try_from(trunc_body.len()).unwrap()];
+    trunc_hs.extend_from_slice(&trunc_body);
+    assert_eq!(insp_trunc.feed(&wrap_tls_record(&trunc_hs)), InspectDecision::Reject("malformed TLS ClientHello"));
+
+    // End-to-end: mismatched SNI and mismatched plain-HTTP Host forward 0 bytes and record denial.
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = upstream.local_addr().unwrap();
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let fwd_clone = Arc::clone(&forwarded);
+    thread::spawn(move || {
+        for stream in upstream.incoming().take(2).flatten() {
+            let fwd = Arc::clone(&fwd_clone);
+            thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf);
+                fwd.fetch_add(buf.len(), Ordering::SeqCst);
+            });
+        }
+    });
+    let redis = Arc::new(FakeRedis::default());
+    redis.set_policy(
+        "r1",
+        "tok",
+        None,
+        r#"{"mode":"allowlist","allowed_domains":["example.com"],"allowed_ports":[80,443]}"#,
+    );
+    let (addr, _, _) = spawn_test_proxy(Config::default(), Arc::clone(&redis), &["93.184.216.34"], Some(up_addr), None);
+
+    let mut c1 = TcpStream::connect(addr).unwrap();
+    write!(c1, "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r1", "tok")).unwrap();
+    assert!(String::from_utf8_lossy(&read_until_double_crlf(&mut c1)).starts_with("HTTP/1.1 200 "));
+    c1.write_all(&frag).unwrap();
+    assert!(read_all_str(c1).is_empty());
+
+    let mut c2 = TcpStream::connect(addr).unwrap();
+    write!(c2, "CONNECT example.com:80 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r1", "tok")).unwrap();
+    assert!(String::from_utf8_lossy(&read_until_double_crlf(&mut c2)).starts_with("HTTP/1.1 200 "));
+    c2.write_all(b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n").unwrap();
+    assert!(read_all_str(c2).is_empty());
+
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(forwarded.load(Ordering::SeqCst), 0);
+    assert!(redis.allows.lock().unwrap().is_empty());
+    let denials = redis.denials.lock().unwrap();
+    assert_eq!(denials.len(), 2);
+    assert!(denials[0].reason.contains("SNI"));
+    assert!(denials[1].reason.contains("Host"));
+}
+
+#[test]
+fn f7_f9_metrics_enforces_cidr_allowlist_and_per_ip_cap() {
+    let metrics = Arc::new(Metrics::new());
+    let denied_cidr = vec![IpCidr::parse("10.0.0.0/8").unwrap()];
+    let (m_addr, _) =
+        spawn_metrics_server_with_cidrs("127.0.0.1:0".parse().unwrap(), Arc::clone(&metrics), denied_cidr).unwrap();
+    let mut c = TcpStream::connect(m_addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let mut buf = [0u8; 32];
+    assert_eq!(c.read(&mut buf).unwrap_or(0), 0);
+
+    // Per-IP cap of 2 drops the 3rd concurrent connection from loopback.
+    let (m_addr2, _) = spawn_metrics_server("127.0.0.1:0".parse().unwrap(), metrics).unwrap();
+    let _s1 = TcpStream::connect(m_addr2).unwrap();
+    let _s2 = TcpStream::connect(m_addr2).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    let mut s3 = TcpStream::connect(m_addr2).unwrap();
+    s3.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    assert_eq!(s3.read(&mut buf).unwrap_or(0), 0);
 }

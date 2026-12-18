@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::config::{LogLevel, log_line};
-use crate::policy::PolicyBlob;
+use crate::config::{LogLevel, MAX_RUN_ID_BYTES, log_line};
+use crate::policy::{PolicyBlob, escape_host_for_log_bounded};
 use crate::redis::RedisStore;
 
 /// Validates `Proxy-Authorization: Basic <base64(run-<id>:<token>)>` against Redis.
@@ -20,14 +20,19 @@ pub fn authenticate(headers: &BTreeMap<String, String>, store: &dyn RedisStore) 
     let decoded = String::from_utf8_lossy(&decoded_bytes);
     let (username, token) = decoded.split_once(':')?;
     let run_id = username.strip_prefix("run-")?;
-    if run_id.is_empty() || token.is_empty() {
+    if run_id.is_empty()
+        || run_id.len() > MAX_RUN_ID_BYTES
+        || run_id.chars().any(|c| c.is_control() || c.is_whitespace())
+        || token.is_empty()
+    {
         return None;
     }
     let raw_blob = match store.get_policy(run_id) {
         Ok(Some(blob)) => blob,
         Ok(None) => return None,
         Err(err) => {
-            log_line(LogLevel::Warn, &format!("failed to load policy for run {run_id}: {err}"));
+            let safe_id = escape_host_for_log_bounded(run_id, MAX_RUN_ID_BYTES);
+            log_line(LogLevel::Warn, &format!("failed to load policy for run {safe_id}: {err}"));
             return None;
         }
     };

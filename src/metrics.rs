@@ -1,16 +1,18 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write as IoWrite};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::slots::{Semaphore, SemaphoreGuard};
+use crate::policy::IpCidr;
+use crate::slots::{Semaphore, SemaphoreGuard, SlotMap};
 
 const MAX_METRICS_CONNS: usize = 8;
+const MAX_METRICS_CONNS_PER_IP: usize = 2;
 const METRICS_STACK_BYTES: usize = 256 * 1024;
-const METRICS_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const METRICS_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
 const DECISIONS: [&str; 3] = ["allowed", "blocked", "unauthorized"];
 const COMPONENTS: [&str; 4] = ["http", "model", "onion", "tor_exit"];
@@ -104,18 +106,37 @@ pub fn spawn_metrics_server(
     addr: SocketAddr,
     metrics: Arc<Metrics>,
 ) -> Result<(SocketAddr, thread::JoinHandle<()>), std::io::Error> {
+    spawn_metrics_server_with_cidrs(addr, metrics, Vec::new())
+}
+
+pub fn spawn_metrics_server_with_cidrs(
+    addr: SocketAddr,
+    metrics: Arc<Metrics>,
+    allow_cidrs: Vec<IpCidr>,
+) -> Result<(SocketAddr, thread::JoinHandle<()>), std::io::Error> {
     let listener = TcpListener::bind(addr)?;
     let local = listener.local_addr()?;
     let slots = Arc::new(Semaphore::new(MAX_METRICS_CONNS));
+    let ip_slots = Arc::new(SlotMap::<IpAddr>::new(MAX_METRICS_CONNS_PER_IP));
     let handle = thread::Builder::new().name("metrics".to_owned()).spawn(move || {
         for stream in listener.incoming().flatten() {
+            let Ok(peer) = stream.peer_addr() else {
+                continue;
+            };
+            let ip = peer.ip();
+            if !allow_cidrs.is_empty() && !allow_cidrs.iter().any(|cidr| cidr.contains(ip)) {
+                continue;
+            }
+            let Some(ip_guard) = ip_slots.try_acquire(&ip) else {
+                continue;
+            };
             let Some(guard) = SemaphoreGuard::try_acquire(Arc::clone(&slots)) else {
-                drop(stream);
                 continue;
             };
             let metrics_clone = Arc::clone(&metrics);
             let _ = thread::Builder::new().name("metrics-conn".to_owned()).stack_size(METRICS_STACK_BYTES).spawn(
                 move || {
+                    let _ip_guard = ip_guard;
                     let _guard = guard;
                     handle_metrics_conn(stream, &metrics_clone);
                 },

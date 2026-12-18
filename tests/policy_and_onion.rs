@@ -7,20 +7,22 @@
 )]
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gravitywell::auth::{authenticate, sha256_hex};
-use gravitywell::config::{Config, parse_bool_flag, parse_cidr_list, parse_model_grants};
+use gravitywell::config::{
+    Config, MAX_RUN_ID_BYTES, parse_bool_flag, parse_cidr_list, parse_model_grants, sanitize_log_msg,
+};
 use gravitywell::onion::{
     OnionAccess, OnionClass, onion_class, onion_identity, onion_permitted, onion_port_exempt, sha3_256,
     tor_clearnet_permitted,
 };
 use gravitywell::policy::{
     EgressPolicy, InternalAllow, IpCidr, PolicyBlob, PolicyMode, ResolvedTarget, Resolver, SystemResolver, check_ip,
-    escape_host_for_log, is_global_ip, is_hard_denied, match_domain, match_internal_allow, resolve_internal,
-    resolve_pinned, valid_target_host,
+    escape_host_for_log, escape_host_for_log_bounded, is_global_ip, is_hard_denied, match_domain, match_internal_allow,
+    resolve_internal, resolve_pinned, valid_target_host,
 };
 use gravitywell::redis::{EgressEvent, RedisStore, RedisUrl};
 use gravitywell::{MeterClass, meter_class};
@@ -193,6 +195,25 @@ fn valid_target_host_and_escaping() {
     }
     assert_eq!(escape_host_for_log("evil.com\x00.allowed.example.com"), "evil.com\\x00.allowed.example.com");
     assert_eq!(escape_host_for_log("a\tb\nc\rd\\e"), "a\\tb\\nc\\rd\\\\e");
+
+    // F5: RFC 1035/1123 length limits (<=253 total, <=63 per label) and bounded escaping.
+    let label63 = "a".repeat(63);
+    let label64 = "a".repeat(64);
+    assert!(valid_target_host(&format!("{label63}.example")));
+    assert!(!valid_target_host(&format!("{label64}.example")));
+    let max253 = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
+    assert_eq!(max253.len(), 253);
+    assert!(valid_target_host(&max253));
+    assert!(valid_target_host(&format!("{max253}.")));
+    let over254 = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(62));
+    assert_eq!(over254.len(), 254);
+    assert!(!valid_target_host(&over254));
+
+    let huge_ctrl = "\x01".repeat(65_536);
+    let bounded = escape_host_for_log_bounded(&huge_ctrl, 64);
+    assert!(bounded.len() <= 64);
+    assert!(bounded.ends_with("..."));
+    assert_eq!(escape_host_for_log_bounded("short", 64), "short");
 }
 
 #[test]
@@ -274,9 +295,14 @@ fn tor_routing_decisions_and_resolver_isolation() {
 fn config_env_and_model_grant_parsing() {
     let defaults = Config::from_env_with(|_| None);
     assert_eq!(defaults.proxy_port, 3128);
+    assert_eq!(defaults.metrics_bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_eq!(defaults.metrics_port, 9109);
+    assert!(defaults.metrics_allow_cidrs.is_empty());
     assert_eq!(defaults.max_connections, 200);
+    assert_eq!(defaults.max_pre_auth_connections, 64);
+    assert_eq!(defaults.max_connections_per_ip, 32);
     assert_eq!(defaults.max_connections_per_run, 24);
+    assert_eq!(defaults.header_read_timeout, Duration::from_secs(10));
     assert_eq!(defaults.max_model_bytes, 8 * 1024 * 1024 * 1024);
     assert_eq!(defaults.model_idle_timeout, Duration::from_secs(900));
     assert!(defaults.model_grants.contains(&("model-gateway".to_owned(), 8810)));
@@ -287,10 +313,20 @@ fn config_env_and_model_grant_parsing() {
     env.insert("PROXY_MODEL_GRANTS", "");
     env.insert("PROXY_MAX_MODEL_BYTES", "0");
     env.insert("HELIOSPHERE_TOR_ENABLED", "true");
+    env.insert("METRICS_BIND", "0.0.0.0");
+    env.insert("METRICS_ALLOW_CIDRS", "10.0.0.0/8, 127.0.0.1");
+    env.insert("PROXY_MAX_PRE_AUTH_CONNECTIONS", "16");
+    env.insert("PROXY_MAX_CONNECTIONS_PER_IP", "8");
+    env.insert("PROXY_HEADER_READ_TIMEOUT", "4");
     let custom = Config::from_env_with(|k| env.get(k).map(|s| (*s).to_owned()));
     assert!(custom.model_grants.is_empty());
     assert_eq!(custom.max_model_bytes, 0);
     assert!(custom.tor_enabled);
+    assert_eq!(custom.metrics_bind, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(custom.metrics_allow_cidrs.len(), 2);
+    assert_eq!(custom.max_pre_auth_connections, 16);
+    assert_eq!(custom.max_connections_per_ip, 8);
+    assert_eq!(custom.header_read_timeout, Duration::from_secs(4));
 
     // Legacy AEGIS_TOR_ENABLED alias still works when HELIOSPHERE_TOR_ENABLED is unset/empty,
     // while an explicit HELIOSPHERE_TOR_ENABLED=false overrides it.
@@ -461,15 +497,23 @@ fn policy_blob_invalid_restrictions_and_negative_cap_fail_closed() {
 
 struct StubAuthStore {
     result: Result<Option<String>, String>,
+    calls: AtomicUsize,
+}
+
+impl StubAuthStore {
+    fn new(result: Result<Option<String>, String>) -> Self {
+        Self { result, calls: AtomicUsize::new(0) }
+    }
 }
 
 impl RedisStore for StubAuthStore {
     fn get_policy(&self, _run_id: &str) -> Result<Option<String>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.result.clone()
     }
     fn record_event(&self, _event: &EgressEvent) {}
-    fn incr_bytes(&self, _run_id: &str, _meter: MeterClass, _delta: u64) -> u64 {
-        0
+    fn incr_bytes(&self, _run_id: &str, _meter: MeterClass, _delta: u64) -> Result<u64, String> {
+        Ok(0)
     }
     fn bytes_used(&self, _run_id: &str, _meter: MeterClass) -> u64 {
         0
@@ -480,7 +524,7 @@ impl RedisStore for StubAuthStore {
 #[test]
 fn auth_rejects_non_final_base64_padding_and_redis_error() {
     let hash = sha256_hex(b"x");
-    let ok_store = StubAuthStore { result: Ok(Some(format!(r#"{{"token_hash":"{hash}","policy":{{}}}}"#))) };
+    let ok_store = StubAuthStore::new(Ok(Some(format!(r#"{{"token_hash":"{hash}","policy":{{}}}}"#))));
     let mut headers = BTreeMap::new();
     // "cnVuLTE6eA==" is "run-1:x"; "cnVuLTE6eA==AA==" has non-final padding.
     headers.insert("proxy-authorization".to_owned(), "Basic cnVuLTE6eA==".to_owned());
@@ -489,7 +533,47 @@ fn auth_rejects_non_final_base64_padding_and_redis_error() {
     headers.insert("proxy-authorization".to_owned(), "Basic cnVuLTE6eA==AA==".to_owned());
     assert!(authenticate(&headers, &ok_store).is_none());
 
-    let err_store = StubAuthStore { result: Err("connection refused".to_owned()) };
+    let err_store = StubAuthStore::new(Err("connection refused".to_owned()));
     headers.insert("proxy-authorization".to_owned(), "Basic cnVuLTE6eA==".to_owned());
     assert!(authenticate(&headers, &err_store).is_none());
+    assert_eq!(err_store.calls.load(Ordering::SeqCst), 1);
+
+    // F8: run_id with control chars, whitespace, or excessive length is rejected before Redis lookup.
+    let bad_store = StubAuthStore::new(Err("should not be queried".to_owned()));
+    for bad_b64 in [
+        // "run-a\nb:x"
+        "cnVuLWEKYjp4",
+        // "run-a\rb:x"
+        "cnVuLWENYjp4",
+        // "run-a b:x"
+        "cnVuLWEgYjp4",
+        // "run-a\x1b[31mb:x"
+        "cnVuLWESCzMxbTp4",
+    ] {
+        headers.insert("proxy-authorization".to_owned(), format!("Basic {bad_b64}"));
+        assert!(authenticate(&headers, &bad_store).is_none());
+    }
+    let long_run = format!("run-{}:x", "a".repeat(MAX_RUN_ID_BYTES.saturating_add(1)));
+    let long_b64 = encode_b64_test(long_run.as_bytes());
+    headers.insert("proxy-authorization".to_owned(), format!("Basic {long_b64}"));
+    assert!(authenticate(&headers, &bad_store).is_none());
+    assert_eq!(bad_store.calls.load(Ordering::SeqCst), 0);
+
+    assert_eq!(sanitize_log_msg("ok\r\nforged\x1b[0m\x00"), "ok\\r\\nforged\\x1b[0m\\x00");
+}
+
+#[allow(clippy::arithmetic_side_effects)]
+fn encode_b64_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(b2 & 0x3f) as usize] as char } else { '=' });
+    }
+    out
 }

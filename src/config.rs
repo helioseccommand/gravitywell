@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -16,9 +18,16 @@ pub const TOR_ISOLATION_REALM: &str = "heliosphere-run";
 
 pub const STREAM_TTL_SECS: u64 = 7200;
 pub const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const UPSTREAM_HEADER_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_HEADER_LINE_BYTES: usize = 65_536;
+pub const MAX_HEADER_BYTES: usize = 65_536;
 pub const MAX_HEADERS: usize = 256;
+pub const MAX_EVENT_HOST_BYTES: usize = 255;
+pub const MAX_EVENT_REASON_BYTES: usize = 512;
+pub const MAX_RUN_ID_BYTES: usize = 128;
+pub const MAX_SCHEME_BYTES: usize = 32;
 
 const DEFAULT_REDIS_URL: &str = "redis://redis:6379/0";
 const DEFAULT_MODEL_GRANTS: &str = "model-gateway:8810";
@@ -69,16 +78,43 @@ pub fn log_enabled(level: LogLevel) -> bool {
 
 pub fn log_line(level: LogLevel, msg: &str) {
     if log_enabled(level) {
-        eprintln!("{} egress-proxy: {msg}", level.as_str());
+        if msg.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            let escaped = sanitize_log_msg(msg);
+            eprintln!("{} egress-proxy: {escaped}", level.as_str());
+        } else {
+            eprintln!("{} egress-proxy: {msg}", level.as_str());
+        }
     }
+}
+
+/// Escapes ASCII control characters so untrusted input cannot forge log lines or inject terminal escapes.
+#[must_use]
+pub fn sanitize_log_msg(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    for ch in msg.chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub redis_url: String,
     pub proxy_port: u16,
+    pub metrics_bind: IpAddr,
     pub metrics_port: u16,
+    pub metrics_allow_cidrs: Vec<IpCidr>,
     pub max_connections: usize,
+    pub max_pre_auth_connections: usize,
+    pub max_connections_per_ip: usize,
     pub max_connections_per_run: usize,
     pub run_slot_wait: Duration,
     pub header_read_timeout: Duration,
@@ -105,8 +141,12 @@ impl Default for Config {
         Self {
             redis_url: DEFAULT_REDIS_URL.to_owned(),
             proxy_port: 3128,
+            metrics_bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             metrics_port: 9109,
+            metrics_allow_cidrs: Vec::new(),
             max_connections: 200,
+            max_pre_auth_connections: 64,
+            max_connections_per_ip: 32,
             max_connections_per_run: 24,
             run_slot_wait: Duration::from_secs(5),
             header_read_timeout: HEADER_READ_TIMEOUT,
@@ -154,15 +194,31 @@ impl Config {
         Self {
             redis_url: get("REDIS_URL").filter(|v| !v.is_empty()).unwrap_or(defaults.redis_url),
             proxy_port: parse_u16(get("PROXY_PORT").as_deref(), defaults.proxy_port),
+            metrics_bind: parse_ip(get("METRICS_BIND").as_deref(), defaults.metrics_bind),
             metrics_port: parse_u16(get("METRICS_PORT").as_deref(), defaults.metrics_port),
+            metrics_allow_cidrs: parse_cidr_list(get("METRICS_ALLOW_CIDRS").as_deref().unwrap_or("")),
             max_connections: parse_usize(get("PROXY_MAX_CONNECTIONS").as_deref(), defaults.max_connections).max(1),
+            max_pre_auth_connections: parse_usize(
+                get("PROXY_MAX_PRE_AUTH_CONNECTIONS").as_deref(),
+                defaults.max_pre_auth_connections,
+            )
+            .max(1),
+            max_connections_per_ip: parse_usize(
+                get("PROXY_MAX_CONNECTIONS_PER_IP").as_deref(),
+                defaults.max_connections_per_ip,
+            )
+            .max(1),
             max_connections_per_run: parse_usize(
                 get("PROXY_MAX_CONNECTIONS_PER_RUN").as_deref(),
                 defaults.max_connections_per_run,
             )
             .max(1),
             run_slot_wait: parse_duration_secs(get("PROXY_RUN_SLOT_WAIT_SECONDS").as_deref(), defaults.run_slot_wait),
-            header_read_timeout: defaults.header_read_timeout,
+            header_read_timeout: parse_duration_secs(
+                get("PROXY_HEADER_READ_TIMEOUT").as_deref(),
+                defaults.header_read_timeout,
+            )
+            .max(Duration::from_millis(100)),
             idle_timeout,
             idle_poll,
             events_maxlen: parse_usize(get("PROXY_EVENTS_MAXLEN").as_deref(), defaults.events_maxlen),
@@ -217,6 +273,10 @@ pub fn parse_model_grants(spec: &str) -> BTreeSet<(String, u16)> {
         out.insert((norm, port));
     }
     out
+}
+
+fn parse_ip(raw: Option<&str>, default: IpAddr) -> IpAddr {
+    raw.and_then(|v| v.trim().parse::<IpAddr>().ok()).unwrap_or(default)
 }
 
 fn parse_u16(raw: Option<&str>, default: u16) -> u16 {

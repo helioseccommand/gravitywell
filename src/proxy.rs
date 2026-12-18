@@ -8,16 +8,19 @@ use std::time::{Duration, Instant};
 
 use crate::auth::authenticate;
 use crate::config::{
-    Config, DIRECT_CONNECT_TIMEOUT, LogLevel, MAX_HEADER_LINE_BYTES, MAX_HEADERS, TOR_ISOLATION_REALM, log_line,
+    Config, DIRECT_CONNECT_TIMEOUT, LogLevel, MAX_EVENT_HOST_BYTES, MAX_HEADER_BYTES, MAX_HEADER_LINE_BYTES,
+    MAX_HEADERS, MAX_SCHEME_BYTES, RESPONSE_WRITE_TIMEOUT, TOR_ISOLATION_REALM, UPSTREAM_HEADER_WRITE_TIMEOUT,
+    log_line,
 };
 use crate::metrics::Metrics;
 use crate::onion::{OnionClass, onion_class, onion_permitted, onion_port_exempt};
 use crate::policy::{
-    EgressPolicy, ResolvedTarget, Resolver, escape_host_for_log, match_internal_allow, resolve_internal,
-    resolve_pinned, valid_target_host,
+    EgressPolicy, PolicyMode, ResolvedTarget, Resolver, escape_host_for_log_bounded, match_internal_allow,
+    resolve_internal, resolve_pinned, valid_target_host,
 };
 use crate::redis::{EgressEvent, RedisStore};
-use crate::slots::{RunSlotMap, Semaphore, SemaphoreGuard};
+use crate::slots::{ReserveOutcome, RunMeterGuard, RunMeterMap, RunSlotMap, Semaphore, SemaphoreGuard, SlotMap};
+use crate::sni::{InspectDecision, TunnelInspector};
 use crate::socks5::socks5_connect;
 use crate::{MeterClass, counter_suffix, meter_class};
 
@@ -69,7 +72,10 @@ pub struct ProxyState {
     pub dialer: Arc<dyn Dialer>,
     pub metrics: Arc<Metrics>,
     pub global_slots: Arc<Semaphore>,
+    pub pre_auth_slots: Arc<Semaphore>,
+    pub ip_slots: Arc<SlotMap<IpAddr>>,
     pub run_slots: Arc<RunSlotMap>,
+    pub run_meters: Arc<RunMeterMap>,
 }
 
 impl std::fmt::Debug for ProxyState {
@@ -91,8 +97,11 @@ impl ProxyState {
         metrics: Arc<Metrics>,
     ) -> Self {
         let global_slots = Arc::new(Semaphore::new(config.max_connections));
+        let pre_auth_slots = Arc::new(Semaphore::new(config.max_pre_auth_connections));
+        let ip_slots = Arc::new(SlotMap::new(config.max_connections_per_ip));
         let run_slots = Arc::new(RunSlotMap::new(config.max_connections_per_run));
-        Self { config, store, resolver, dialer, metrics, global_slots, run_slots }
+        let run_meters = Arc::new(RunMeterMap::new());
+        Self { config, store, resolver, dialer, metrics, global_slots, pre_auth_slots, ip_slots, run_slots, run_meters }
     }
 
     fn record_event(&self, event: &EgressEvent) {
@@ -121,11 +130,19 @@ pub fn spawn_proxy_server(
 
 fn serve_listener(listener: &TcpListener, state: &Arc<ProxyState>) {
     for stream in listener.incoming().flatten() {
-        let guard = SemaphoreGuard::acquire(Arc::clone(&state.global_slots));
+        let Ok(peer) = stream.peer_addr() else {
+            continue;
+        };
+        let Some(ip_guard) = state.ip_slots.try_acquire(&peer.ip()) else {
+            continue;
+        };
+        let Some(pre_auth_guard) = SemaphoreGuard::try_acquire(Arc::clone(&state.pre_auth_slots)) else {
+            continue;
+        };
         let state_clone = Arc::clone(state);
         let spawned = thread::Builder::new().stack_size(WORKER_STACK_BYTES).spawn(move || {
-            let _guard = guard;
-            handle_client(stream, &state_clone);
+            let _ip_guard = ip_guard;
+            handle_client_with_pre_auth(stream, &state_clone, Some(pre_auth_guard));
         });
         if let Err(err) = spawned {
             log_line(LogLevel::Error, &format!("failed to spawn worker thread: {err}"));
@@ -134,14 +151,18 @@ fn serve_listener(listener: &TcpListener, state: &Arc<ProxyState>) {
 }
 
 pub fn handle_client(stream: TcpStream, state: &ProxyState) {
+    handle_client_with_pre_auth(stream, state, None);
+}
+
+fn handle_client_with_pre_auth(stream: TcpStream, state: &ProxyState, pre_auth_guard: Option<SemaphoreGuard>) {
     let _ = stream.set_read_timeout(Some(state.config.header_read_timeout));
-    let _ = stream.set_write_timeout(Some(state.config.header_read_timeout));
+    let _ = stream.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT));
     let _ = stream.set_nodelay(true);
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(stream);
-    if let Err(err) = handle_inner(&mut reader, &mut writer, state) {
+    if let Err(err) = handle_inner(&mut reader, &mut writer, state, pre_auth_guard) {
         log_line(LogLevel::Debug, &format!("connection handler error: {err}"));
     }
     let _ = writer.shutdown(Shutdown::Both);
@@ -151,6 +172,7 @@ fn handle_inner(
     reader: &mut BufReader<TcpStream>,
     writer: &mut TcpStream,
     state: &ProxyState,
+    pre_auth_guard: Option<SemaphoreGuard>,
 ) -> Result<(), std::io::Error> {
     let (request_line, headers) = match read_headers(reader, state.config.header_read_timeout) {
         Ok(Some(head)) => head,
@@ -176,6 +198,13 @@ fn handle_inner(
         state.metrics.inc_request("unauthorized", "http");
         return Ok(());
     };
+
+    let Some(_global_guard) =
+        SemaphoreGuard::acquire_timeout(Arc::clone(&state.global_slots), state.config.run_slot_wait)
+    else {
+        return respond(writer, 503, "Service Unavailable");
+    };
+    drop(pre_auth_guard);
 
     let Some(_slot) = state.run_slots.acquire_timeout(&run_id, state.config.run_slot_wait) else {
         state.record_event(&EgressEvent {
@@ -204,7 +233,10 @@ struct ParsedUri {
 
 fn parse_absolute_uri(target: &str) -> Option<ParsedUri> {
     let (scheme_raw, rest) = target.split_once("://")?;
-    if scheme_raw.is_empty() {
+    if scheme_raw.is_empty()
+        || scheme_raw.len() > MAX_SCHEME_BYTES
+        || !scheme_raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
         return None;
     }
     let scheme = scheme_raw.to_ascii_lowercase();
@@ -283,7 +315,7 @@ fn handle_authenticated(
         state.record_event(&EgressEvent {
             run_id: run_id.to_owned(),
             decision: "blocked".to_owned(),
-            host: escape_host_for_log(&host),
+            host: escape_host_for_log_bounded(&host, MAX_EVENT_HOST_BYTES),
             port,
             reason: "malformed host in request target".to_owned(),
             sent: 0,
@@ -370,8 +402,9 @@ fn handle_authenticated(
         }
     };
 
+    let initial_used = cap.map_or(0, |_| state.store.bytes_used(run_id, meter));
     if let Some(limit) = cap
-        && state.store.bytes_used(run_id, meter) >= limit
+        && state.run_meters.current_total(run_id, meter, initial_used) >= limit
     {
         state.record_event(&EgressEvent {
             run_id: run_id.to_owned(),
@@ -479,15 +512,16 @@ fn handle_authenticated(
         writer.flush()?;
     } else {
         let host_header = if host.contains(':') { format!("[{host}]") } else { host.clone() };
-        write_latin1(&mut upstream, &format!("{method} {origin_path} HTTP/1.1\r\nHost: {host_header}\r\n"))?;
+        let mut head_buf = Vec::with_capacity(512);
+        append_latin1(&mut head_buf, &format!("{method} {origin_path} HTTP/1.1\r\nHost: {host_header}\r\n"));
         for (name, value) in headers {
             if matches!(name.as_str(), "proxy-authorization" | "proxy-connection" | "host" | "connection") {
                 continue;
             }
-            write_latin1(&mut upstream, &format!("{name}: {value}\r\n"))?;
+            append_latin1(&mut head_buf, &format!("{name}: {value}\r\n"));
         }
-        upstream.write_all(b"Connection: close\r\n\r\n")?;
-        upstream.flush()?;
+        head_buf.extend_from_slice(b"Connection: close\r\n\r\n");
+        write_all_with_deadline(&mut upstream, &head_buf, UPSTREAM_HEADER_WRITE_TIMEOUT)?;
     }
 
     let leftover = reader.buffer().to_vec();
@@ -495,14 +529,42 @@ fn handle_authenticated(
     let client_read = reader.get_ref().try_clone()?;
     let client_write = writer.try_clone()?;
     let upstream_read = upstream.try_clone()?;
-    let (sent, received) =
-        relay_streams(state, run_id, meter, cap, &leftover, client_read, client_write, upstream_read, upstream);
+    let run_meter = state.run_meters.acquire(run_id, meter, initial_used);
+    let inspector =
+        (is_connect && !internal && policy.mode == PolicyMode::Allowlist && host.parse::<IpAddr>().is_err())
+            .then(|| TunnelInspector::new(&host));
+    let rejected_reason = relay_streams(
+        state,
+        run_id,
+        meter,
+        cap,
+        &run_meter,
+        inspector,
+        &leftover,
+        client_read,
+        client_write,
+        upstream_read,
+        upstream,
+    );
+
+    flush_run_meter(state, run_id, meter, cap, &run_meter);
+
+    if let Some(reject_reason) = rejected_reason {
+        state.record_event(&EgressEvent {
+            run_id: run_id.to_owned(),
+            decision: "blocked".to_owned(),
+            host,
+            port,
+            reason: reject_reason.to_owned(),
+            sent: 0,
+            received: 0,
+            internal,
+            component,
+        });
+        return Ok(());
+    }
 
     if meter == MeterClass::Model {
-        let total = sent.saturating_add(received);
-        if total > 0 {
-            let _ = state.store.incr_bytes(run_id, meter, total);
-        }
         state.metrics.inc_request("allowed", &component);
         return Ok(());
     }
@@ -513,25 +575,19 @@ fn handle_authenticated(
         host,
         port,
         reason: reason.to_owned(),
-        sent,
-        received,
+        sent: 0,
+        received: 0,
         internal,
         component,
     });
     Ok(())
 }
 
-struct RelayCounts {
-    a2b: u64,
-    b2a: u64,
-    published: u64,
-}
-
 struct RelayShared {
     started: Instant,
     last_activity_ms: AtomicU64,
     stop: AtomicBool,
-    counts: Mutex<RelayCounts>,
+    rejected: Mutex<Option<&'static str>>,
 }
 
 impl RelayShared {
@@ -540,7 +596,7 @@ impl RelayShared {
             started: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             stop: AtomicBool::new(false),
-            counts: Mutex::new(RelayCounts { a2b: 0, b2a: 0, published: 0 }),
+            rejected: Mutex::new(None),
         }
     }
 
@@ -557,6 +613,11 @@ impl RelayShared {
         let last = self.last_activity_ms.load(Ordering::Acquire);
         now.saturating_sub(last) >= idle_timeout_ms
     }
+
+    fn set_rejected(&self, reason: &'static str) {
+        let mut guard = self.rejected.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(reason);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -565,12 +626,14 @@ fn relay_streams(
     run_id: &str,
     meter: MeterClass,
     cap: Option<u64>,
+    run_meter: &RunMeterGuard,
+    inspector: Option<TunnelInspector>,
     initial_a2b: &[u8],
     client_read: TcpStream,
     client_write: TcpStream,
     upstream_read: TcpStream,
     upstream_write: TcpStream,
-) -> (u64, u64) {
+) -> Option<&'static str> {
     let idle_timeout =
         if meter == MeterClass::Model { state.config.model_idle_timeout } else { state.config.idle_timeout };
     let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
@@ -585,6 +648,8 @@ fn relay_streams(
                 run_id,
                 meter,
                 cap,
+                run_meter,
+                inspector,
                 true,
                 idle_timeout_ms,
                 idle_poll,
@@ -599,6 +664,8 @@ fn relay_streams(
             run_id,
             meter,
             cap,
+            run_meter,
+            None,
             false,
             idle_timeout_ms,
             idle_poll,
@@ -608,18 +675,7 @@ fn relay_streams(
         );
     });
 
-    let (sent, received, published) = {
-        let c = shared.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (c.a2b, c.b2a, c.published)
-    };
-    let owing = sent.saturating_add(received).saturating_sub(published);
-    if owing == 0 {
-        (0, 0)
-    } else if received >= owing {
-        (0, owing)
-    } else {
-        (owing.saturating_sub(received), received)
-    }
+    *shared.rejected.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,6 +685,8 @@ fn pump_direction(
     run_id: &str,
     meter: MeterClass,
     cap: Option<u64>,
+    run_meter: &RunMeterGuard,
+    mut inspector: Option<TunnelInspector>,
     is_a2b: bool,
     idle_timeout_ms: u64,
     idle_poll: Duration,
@@ -642,16 +700,10 @@ fn pump_direction(
 
     if !initial.is_empty() {
         shared.touch();
-        let len = u64::try_from(initial.len()).unwrap_or(u64::MAX);
-        if !account_chunk(shared, state, run_id, meter, cap, is_a2b, len) {
+        if !forward_chunk(shared, state, run_id, meter, cap, run_meter, &mut inspector, direction, &mut dst, initial) {
             close_both(shared, &src, &dst);
             return;
         }
-        if dst.write_all(initial).is_err() {
-            close_both(shared, &src, &dst);
-            return;
-        }
-        state.metrics.inc_bytes(direction, len);
     }
 
     let mut buf = vec![0u8; RELAY_BUF_SIZE];
@@ -660,17 +712,23 @@ fn pump_direction(
             Ok(0) => break,
             Ok(n) => {
                 shared.touch();
-                let len = u64::try_from(n).unwrap_or(u64::MAX);
-                if !account_chunk(shared, state, run_id, meter, cap, is_a2b, len) {
-                    break;
-                }
                 let Some(chunk) = buf.get(0..n) else {
                     break;
                 };
-                if dst.write_all(chunk).is_err() {
+                if !forward_chunk(
+                    shared,
+                    state,
+                    run_id,
+                    meter,
+                    cap,
+                    run_meter,
+                    &mut inspector,
+                    direction,
+                    &mut dst,
+                    chunk,
+                ) {
                     break;
                 }
-                state.metrics.inc_bytes(direction, len);
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -684,6 +742,58 @@ fn pump_direction(
     close_both(shared, &src, &dst);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn forward_chunk(
+    shared: &RelayShared,
+    state: &ProxyState,
+    run_id: &str,
+    meter: MeterClass,
+    cap: Option<u64>,
+    run_meter: &RunMeterGuard,
+    inspector: &mut Option<TunnelInspector>,
+    direction: &str,
+    dst: &mut TcpStream,
+    chunk: &[u8],
+) -> bool {
+    if let Some(insp) = inspector.as_mut() {
+        match insp.feed(chunk) {
+            InspectDecision::NeedMore => return true,
+            InspectDecision::Reject(reason) => {
+                shared.set_rejected(reason);
+                return false;
+            }
+            InspectDecision::Allow => {
+                let buffered = insp.take_buffer();
+                *inspector = None;
+                return write_metered(state, run_id, meter, cap, run_meter, direction, dst, &buffered);
+            }
+        }
+    }
+    write_metered(state, run_id, meter, cap, run_meter, direction, dst, chunk)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_metered(
+    state: &ProxyState,
+    run_id: &str,
+    meter: MeterClass,
+    cap: Option<u64>,
+    run_meter: &RunMeterGuard,
+    direction: &str,
+    dst: &mut TcpStream,
+    data: &[u8],
+) -> bool {
+    let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    if !account_chunk(state, run_id, meter, cap, run_meter, len) {
+        return false;
+    }
+    if dst.write_all(data).is_err() {
+        return false;
+    }
+    state.metrics.inc_bytes(direction, len);
+    true
+}
+
 fn close_both(shared: &RelayShared, src: &TcpStream, dst: &TcpStream) {
     shared.stop.store(true, Ordering::Release);
     let _ = dst.shutdown(Shutdown::Both);
@@ -691,46 +801,56 @@ fn close_both(shared: &RelayShared, src: &TcpStream, dst: &TcpStream) {
 }
 
 fn account_chunk(
-    shared: &RelayShared,
     state: &ProxyState,
     run_id: &str,
     meter: MeterClass,
     cap: Option<u64>,
-    is_a2b: bool,
+    run_meter: &RunMeterGuard,
     len: u64,
 ) -> bool {
-    let (flush_delta, moved) = {
-        let mut counts = shared.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if is_a2b {
-            counts.a2b = counts.a2b.saturating_add(len);
-        } else {
-            counts.b2a = counts.b2a.saturating_add(len);
-        }
-        let moved = counts.a2b.saturating_add(counts.b2a);
-        let unflushed = moved.saturating_sub(counts.published);
-        if unflushed >= state.config.meter_flush_bytes {
-            counts.published = moved;
-            (Some(unflushed), moved)
-        } else {
-            (None, moved)
-        }
-    };
-
-    if let Some(delta) = flush_delta {
-        let total = state.store.incr_bytes(run_id, meter, delta);
-        if cap.is_some_and(|limit| total > limit) {
+    match run_meter.reserve(len, cap, state.config.meter_flush_bytes) {
+        ReserveOutcome::Allowed => true,
+        ReserveOutcome::Exceeded => {
             if meter == MeterClass::Egress {
                 state.store.trip_byte_cap(run_id);
             }
-            return false;
+            false
         }
-    } else if cap.is_some_and(|limit| moved > limit) {
-        if meter == MeterClass::Egress {
-            state.store.trip_byte_cap(run_id);
+        ReserveOutcome::Flush(delta) => {
+            if let Ok(total) = state.store.incr_bytes(run_id, meter, delta) {
+                let observed = run_meter.finish_flush(delta, total);
+                if cap.is_some_and(|limit| observed > limit) {
+                    if meter == MeterClass::Egress {
+                        state.store.trip_byte_cap(run_id);
+                    }
+                    return false;
+                }
+                true
+            } else {
+                run_meter.fail_flush(delta);
+                // Fail closed when a cap is enforced and Redis cannot confirm cumulative spend.
+                cap.is_none()
+            }
         }
-        return false;
     }
-    true
+}
+
+fn flush_run_meter(state: &ProxyState, run_id: &str, meter: MeterClass, cap: Option<u64>, run_meter: &RunMeterGuard) {
+    let delta = run_meter.take_unflushed();
+    if delta == 0 {
+        return;
+    }
+    match state.store.incr_bytes(run_id, meter, delta) {
+        Ok(total) => {
+            let observed = run_meter.finish_flush(delta, total);
+            if meter == MeterClass::Egress && cap.is_some_and(|limit| observed > limit) {
+                state.store.trip_byte_cap(run_id);
+            }
+        }
+        Err(_) => {
+            run_meter.fail_flush(delta);
+        }
+    }
 }
 
 type ParsedRequestHead = (String, BTreeMap<String, String>);
@@ -747,9 +867,11 @@ fn read_headers(
     timeout: Duration,
 ) -> Result<Option<ParsedRequestHead>, HeaderReadError> {
     let deadline = Instant::now().checked_add(timeout);
-    let Some(first_raw) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES, deadline)? else {
+    let mut remaining = MAX_HEADER_BYTES;
+    let Some(first_raw) = read_bounded_line(reader, remaining.min(MAX_HEADER_LINE_BYTES), deadline)? else {
         return Ok(None);
     };
+    remaining = remaining.saturating_sub(first_raw.len());
     let first_trimmed = strip_line_ending(&first_raw);
     if first_trimmed.contains(&b'\r') {
         return Err(HeaderReadError::Malformed);
@@ -761,9 +883,10 @@ fn read_headers(
     let mut headers = BTreeMap::new();
     let mut seen_end = false;
     for _ in 0..=MAX_HEADERS {
-        let Some(raw) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES, deadline)? else {
+        let Some(raw) = read_bounded_line(reader, remaining.min(MAX_HEADER_LINE_BYTES), deadline)? else {
             return Ok(None);
         };
+        remaining = remaining.saturating_sub(raw.len());
         if raw == b"\r\n" || raw == b"\n" || raw.is_empty() {
             seen_end = true;
             break;
@@ -837,9 +960,31 @@ fn decode_latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
-fn write_latin1(dst: &mut TcpStream, text: &str) -> Result<(), std::io::Error> {
-    let bytes: Vec<u8> = text.chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect();
-    dst.write_all(&bytes)
+fn append_latin1(out: &mut Vec<u8>, text: &str) {
+    out.extend(text.chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')));
+}
+
+fn write_all_with_deadline(dst: &mut TcpStream, mut data: &[u8], timeout: Duration) -> Result<(), std::io::Error> {
+    let deadline = Instant::now().checked_add(timeout);
+    while !data.is_empty() {
+        if let Some(dl) = deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "upstream header write timed out"));
+            }
+            let remaining = dl.saturating_duration_since(now).max(Duration::from_millis(1));
+            let _ = dst.set_write_timeout(Some(remaining));
+        }
+        match dst.write(data) {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "upstream closed during header write")),
+            Ok(n) => {
+                data = data.get(n..).unwrap_or(&[]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    dst.flush()
 }
 
 fn respond(writer: &mut TcpStream, code: u16, text: &str) -> Result<(), std::io::Error> {
@@ -851,4 +996,23 @@ fn respond(writer: &mut TcpStream, code: u16, text: &str) -> Result<(), std::io:
     )?;
     writer.write_all(body)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_all_with_deadline_times_out_and_sets_socket_timeout() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return };
+        let Ok(addr) = listener.local_addr() else { return };
+        let Ok(mut client) = TcpStream::connect(addr) else { return };
+        let Ok((_server, _)) = listener.accept() else { return };
+
+        let err = write_all_with_deadline(&mut client, b"GET / HTTP/1.1\r\n\r\n", Duration::ZERO);
+        assert!(err.is_err_and(|e| e.kind() == ErrorKind::TimedOut));
+
+        assert!(write_all_with_deadline(&mut client, b"ok", Duration::from_secs(2)).is_ok());
+        assert!(client.write_timeout().ok().flatten().is_some_and(|t| t <= Duration::from_secs(2)));
+    }
 }
