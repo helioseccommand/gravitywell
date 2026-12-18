@@ -1,0 +1,60 @@
+# Crate allowlist and license policy for gravitywell.
+[graph]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Only GPL-3.0-only (our own crates) and GPLv3-compatible permissive inbound dependencies.
+allow = [
+    "GPL-3.0-only",
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+private = { ignore = false }
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+allow = [
+    { crate = "gravitywell", reason = "local crate" },
+    { crate = "mesosphere", reason = "Heliosphere shared egress policy crate" },
+    { crate = "serde_json", reason = "Redis policy blob JSON parsing" },
+    { crate = "serde_core", reason = "transitive dependency of serde_json" },
+    { crate = "serde", reason = "optional transitive dependency of serde_json" },
+    { crate = "itoa", reason = "transitive dependency of serde_json" },
+    { crate = "memchr", reason = "transitive dependency of serde_json" },
+    { crate = "zmij", reason = "transitive dependency of serde_json" },
+    { crate = "sha2", reason = "SHA-256 verification of run proxy bearer tokens" },
+    { crate = "digest", reason = "transitive dependency of sha2" },
+    { crate = "block-buffer", reason = "transitive dependency of sha2" },
+    { crate = "crypto-common", reason = "transitive dependency of sha2" },
+    { crate = "generic-array", reason = "transitive dependency of sha2" },
+    { crate = "typenum", reason = "transitive dependency of sha2" },
+    { crate = "version_check", reason = "build dependency of generic-array" },
+    { crate = "cfg-if", reason = "transitive dependency of sha2" },
+    { crate = "cpufeatures", reason = "transitive dependency of sha2" },
+    { crate = "libc", reason = "transitive dependency of cpufeatures on aarch64-linux" },
+    { crate = "subtle", reason = "constant-time digest comparison" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

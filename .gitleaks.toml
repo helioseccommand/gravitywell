@@ -1,0 +1,9 @@
+title = "heliosphere component gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "no-internal-domain-leak"
+description = "Prevent internal corporate or non-RFC2606 hostnames from leaking into public OSS repos"
+regex = '''(?i)command\.heliospheresecurity\.com'''
