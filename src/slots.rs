@@ -226,9 +226,32 @@ pub struct RunSlotGuard {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapLimits {
+    /// Admission cap for new connections. Once cumulative bytes reach `soft`,
+    /// new connections are blocked while in-flight transfers may finish up to `hard`.
+    pub soft: u64,
+    /// Hard relay cutoff (`hard >= soft`). Exceeding `hard` closes the transfer
+    /// and trips `agent:run:cancel:<run_id>=egress_cap` for egress meters.
+    pub hard: u64,
+}
+
+impl CapLimits {
+    #[must_use]
+    pub const fn strict(limit: u64) -> Self {
+        Self { soft: limit, hard: limit }
+    }
+
+    #[must_use]
+    pub const fn with_grace(soft: u64, hard: u64) -> Self {
+        let clamped_hard = if hard < soft { soft } else { hard };
+        Self { soft, hard: clamped_hard }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveOutcome {
     Allowed,
-    Flush(u64),
+    Flush { delta: u64, entered_grace: bool },
     Exceeded,
 }
 
@@ -238,6 +261,7 @@ struct MeterState {
     unflushed: u64,
     in_flight: u64,
     active: usize,
+    soft_logged: bool,
 }
 
 #[derive(Debug)]
@@ -276,7 +300,13 @@ impl RunMeterMap {
         let mut map = self.meters.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = Arc::clone(map.entry(key.clone()).or_insert_with(|| {
             Arc::new(RunMeter {
-                state: Mutex::new(MeterState { known_total: seed_total, unflushed: 0, in_flight: 0, active: 0 }),
+                state: Mutex::new(MeterState {
+                    known_total: seed_total,
+                    unflushed: 0,
+                    in_flight: 0,
+                    active: 0,
+                    soft_logged: false,
+                }),
             })
         }));
         {
@@ -298,19 +328,23 @@ pub struct RunMeterGuard {
 
 impl RunMeterGuard {
     #[must_use]
-    pub fn reserve(&self, len: u64, cap: Option<u64>, flush_bytes: u64) -> ReserveOutcome {
+    pub fn reserve(&self, len: u64, limits: Option<CapLimits>, flush_bytes: u64) -> ReserveOutcome {
         let mut st = self.meter.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let projected = st.known_total.saturating_add(st.in_flight).saturating_add(st.unflushed).saturating_add(len);
-        if cap.is_some_and(|limit| projected > limit) {
+        if limits.is_some_and(|lim| projected > lim.hard) {
             return ReserveOutcome::Exceeded;
         }
         st.unflushed = st.unflushed.saturating_add(len);
-        let threshold = cap.map_or(flush_bytes, |limit| flush_bytes.min(limit.max(1))).max(1);
-        if st.unflushed >= threshold {
+        let entered_grace = limits.is_some_and(|lim| lim.hard > lim.soft && projected > lim.soft && !st.soft_logged);
+        if entered_grace {
+            st.soft_logged = true;
+        }
+        let threshold = limits.map_or(flush_bytes, |lim| flush_bytes.min(lim.soft.max(1))).max(1);
+        if entered_grace || st.unflushed >= threshold {
             let delta = st.unflushed;
             st.unflushed = 0;
             st.in_flight = st.in_flight.saturating_add(delta);
-            ReserveOutcome::Flush(delta)
+            ReserveOutcome::Flush { delta, entered_grace }
         } else {
             ReserveOutcome::Allowed
         }

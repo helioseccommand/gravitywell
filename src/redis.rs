@@ -134,6 +134,9 @@ pub trait RedisStore: Send + Sync {
     fn incr_bytes(&self, run_id: &str, meter: MeterClass, delta: u64) -> Result<u64, String>;
     fn bytes_used(&self, run_id: &str, meter: MeterClass) -> u64;
     fn trip_byte_cap(&self, run_id: &str);
+    fn is_cap_tripped(&self, _run_id: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -481,6 +484,14 @@ impl RedisStore for RespClient {
         let _ = self.run_idempotent(|conn| {
             conn.command(&[b"SETEX", key.as_bytes(), ttl_str.as_bytes(), EGRESS_CAP_MARKER.as_bytes()])
         });
+    }
+
+    fn is_cap_tripped(&self, run_id: &str) -> bool {
+        let key = format!("{CANCEL_PREFIX}{run_id}");
+        matches!(
+            self.run_idempotent(|conn| conn.command(&[b"GET", key.as_bytes()])),
+            Ok(RespValue::Bulk(s) | RespValue::Simple(s)) if s == EGRESS_CAP_MARKER
+        )
     }
 }
 

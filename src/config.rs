@@ -34,6 +34,17 @@ const DEFAULT_MODEL_GRANTS: &str = "model-gateway:8810";
 const DEFAULT_MAX_INTERNAL_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_MAX_MODEL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const DEFAULT_METER_FLUSH_BYTES: u64 = 1024 * 1024;
+pub const DEFAULT_EGRESS_OVERRUN_PERCENT: u8 = 10;
+pub const MAX_EGRESS_OVERRUN_PERCENT: u8 = 25;
+
+/// Computes the hard byte ceiling for an in-flight egress transfer given a soft cap
+/// and an overrun grace percentage (clamped to `0..=MAX_EGRESS_OVERRUN_PERCENT`).
+#[must_use]
+pub fn egress_hard_cap(soft_cap: u64, overrun_percent: u8) -> u64 {
+    let pct = overrun_percent.min(MAX_EGRESS_OVERRUN_PERCENT);
+    let extra = u128::from(soft_cap).saturating_mul(u128::from(pct)).checked_div(100).unwrap_or(0);
+    u64::try_from(u128::from(soft_cap).saturating_add(extra)).unwrap_or(u64::MAX)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -123,6 +134,7 @@ pub struct Config {
     pub events_maxlen: usize,
     pub denials_maxlen: usize,
     pub meter_flush_bytes: u64,
+    pub egress_overrun_percent: u8,
     pub max_internal_bytes: u64,
     pub model_grants: BTreeSet<(String, u16)>,
     pub max_model_bytes: u64,
@@ -155,6 +167,7 @@ impl Default for Config {
             events_maxlen: 2000,
             denials_maxlen: 5000,
             meter_flush_bytes: DEFAULT_METER_FLUSH_BYTES,
+            egress_overrun_percent: DEFAULT_EGRESS_OVERRUN_PERCENT,
             max_internal_bytes: DEFAULT_MAX_INTERNAL_BYTES,
             model_grants: parse_model_grants(DEFAULT_MODEL_GRANTS),
             max_model_bytes: DEFAULT_MAX_MODEL_BYTES,
@@ -224,6 +237,11 @@ impl Config {
             events_maxlen: parse_usize(get("PROXY_EVENTS_MAXLEN").as_deref(), defaults.events_maxlen),
             denials_maxlen: parse_usize(get("PROXY_DENIALS_MAXLEN").as_deref(), defaults.denials_maxlen),
             meter_flush_bytes: parse_u64(get("PROXY_METER_FLUSH_BYTES").as_deref(), defaults.meter_flush_bytes).max(1),
+            egress_overrun_percent: parse_u8(
+                get("PROXY_EGRESS_OVERRUN_PERCENT").as_deref(),
+                defaults.egress_overrun_percent,
+            )
+            .min(MAX_EGRESS_OVERRUN_PERCENT),
             max_internal_bytes: parse_u64(get("PROXY_MAX_INTERNAL_BYTES").as_deref(), defaults.max_internal_bytes),
             model_grants: parse_model_grants(&model_grants_spec),
             max_model_bytes: parse_u64(get("PROXY_MAX_MODEL_BYTES").as_deref(), defaults.max_model_bytes),
@@ -277,6 +295,10 @@ pub fn parse_model_grants(spec: &str) -> BTreeSet<(String, u16)> {
 
 fn parse_ip(raw: Option<&str>, default: IpAddr) -> IpAddr {
     raw.and_then(|v| v.trim().parse::<IpAddr>().ok()).unwrap_or(default)
+}
+
+fn parse_u8(raw: Option<&str>, default: u8) -> u8 {
+    raw.and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(default)
 }
 
 fn parse_u16(raw: Option<&str>, default: u16) -> u16 {

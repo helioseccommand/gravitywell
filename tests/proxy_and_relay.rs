@@ -96,6 +96,10 @@ impl RedisStore for FakeRedis {
     fn trip_byte_cap(&self, run_id: &str) {
         self.cancels.lock().unwrap().insert(run_id.to_owned(), "egress_cap".to_owned());
     }
+
+    fn is_cap_tripped(&self, run_id: &str) -> bool {
+        self.cancels.lock().unwrap().get(run_id).is_some_and(|v| v == "egress_cap")
+    }
 }
 
 struct FixedResolver(Vec<IpAddr>);
@@ -1172,6 +1176,7 @@ fn f2_concurrent_tunnels_share_byte_cap_and_trip_cancel() {
 
     let mut cfg = Config::default();
     cfg.meter_flush_bytes = 1024 * 1024;
+    cfg.egress_overrun_percent = 0;
     cfg.max_connections_per_run = 24;
     cfg.max_connections_per_ip = 32;
     let redis = Arc::new(FakeRedis::default());
@@ -1417,4 +1422,87 @@ fn f7_f9_metrics_enforces_cidr_allowlist_and_per_ip_cap() {
     let mut s3 = TcpStream::connect(m_addr2).unwrap();
     s3.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
     assert_eq!(s3.read(&mut buf).unwrap_or(0), 0);
+}
+
+#[test]
+fn egress_overrun_grace_lets_inflight_finish_blocks_new_and_kills_past_hard_cap() {
+    use gravitywell::config::{DEFAULT_EGRESS_OVERRUN_PERCENT, MAX_EGRESS_OVERRUN_PERCENT, egress_hard_cap};
+
+    assert_eq!(DEFAULT_EGRESS_OVERRUN_PERCENT, 10);
+    assert_eq!(egress_hard_cap(10_000_000, 10), 11_000_000);
+    assert_eq!(egress_hard_cap(0, 10), 0);
+    assert_eq!(egress_hard_cap(1000, 99), egress_hard_cap(1000, MAX_EGRESS_OVERRUN_PERCENT));
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = upstream.local_addr().unwrap();
+    let total_rx = Arc::new(AtomicUsize::new(0));
+    let rx_clone = Arc::clone(&total_rx);
+    thread::spawn(move || {
+        for stream in upstream.incoming().flatten() {
+            let rx = Arc::clone(&rx_clone);
+            thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            rx.fetch_add(n, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Soft cap = 1000 B, default 10% grace => hard cap = 1100 B.
+    let mut cfg = Config::default();
+    cfg.meter_flush_bytes = 1024 * 1024;
+    let redis = Arc::new(FakeRedis::default());
+    redis.set_policy(
+        "r1",
+        "tok",
+        Some(1000),
+        r#"{"mode":"allowlist","allowed_domains":["example.com"],"allowed_ports":[443]}"#,
+    );
+    let (addr, _, _) = spawn_test_proxy(cfg, Arc::clone(&redis), &["93.184.216.34"], Some(up_addr), None);
+
+    // 1. In-flight transfer sends 1050 B (5% over 1000 B soft cap, within 1100 B hard cap).
+    //    Must complete intact WITHOUT setting egress_cap cancel flag.
+    let mut c1 = TcpStream::connect(addr).unwrap();
+    write!(c1, "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r1", "tok")).unwrap();
+    assert!(String::from_utf8_lossy(&read_until_double_crlf(&mut c1)).starts_with("HTTP/1.1 200 "));
+    c1.write_all(&[b'x'; 1050]).unwrap();
+    let _ = c1.shutdown(Shutdown::Write);
+    let _ = read_all_str(c1);
+    thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(total_rx.load(Ordering::SeqCst), 1050);
+    assert_eq!(redis.counter("r1:bytes"), 1050);
+    assert!(redis.cancels.lock().unwrap().is_empty(), "soft-cap grace must not kill the run");
+
+    // 2. Any new connection after soft cap is reached must immediately get 403.
+    let mut c2 = TcpStream::connect(addr).unwrap();
+    write!(c2, "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r1", "tok")).unwrap();
+    assert!(read_all_str(c2).starts_with("HTTP/1.1 403 "));
+
+    // 3. A fresh run whose in-flight transfer exceeds hard cap (1100 B) trips egress_cap
+    //    AND blocks even tiny subsequent requests via is_cap_tripped.
+    redis.set_policy(
+        "r2",
+        "tok",
+        Some(1000),
+        r#"{"mode":"allowlist","allowed_domains":["example.com"],"allowed_ports":[443]}"#,
+    );
+    let mut c3 = TcpStream::connect(addr).unwrap();
+    write!(c3, "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r2", "tok")).unwrap();
+    assert!(String::from_utf8_lossy(&read_until_double_crlf(&mut c3)).starts_with("HTTP/1.1 200 "));
+    c3.write_all(&[b'y'; 2000]).unwrap();
+    let _ = read_all_str(c3);
+    thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(redis.cancels.lock().unwrap().get("r2").map(String::as_str), Some("egress_cap"));
+    let mut c4 = TcpStream::connect(addr).unwrap();
+    write!(c4, "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n", basic_auth("r2", "tok")).unwrap();
+    assert!(read_all_str(c4).starts_with("HTTP/1.1 403 "));
 }

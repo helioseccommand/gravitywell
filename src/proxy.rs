@@ -10,7 +10,7 @@ use crate::auth::authenticate;
 use crate::config::{
     Config, DIRECT_CONNECT_TIMEOUT, LogLevel, MAX_EVENT_HOST_BYTES, MAX_HEADER_BYTES, MAX_HEADER_LINE_BYTES,
     MAX_HEADERS, MAX_SCHEME_BYTES, RESPONSE_WRITE_TIMEOUT, TOR_ISOLATION_REALM, UPSTREAM_HEADER_WRITE_TIMEOUT,
-    log_line,
+    egress_hard_cap, log_line,
 };
 use crate::metrics::Metrics;
 use crate::onion::{OnionClass, onion_class, onion_permitted, onion_port_exempt};
@@ -19,7 +19,9 @@ use crate::policy::{
     resolve_internal, resolve_pinned, valid_target_host,
 };
 use crate::redis::{EgressEvent, RedisStore};
-use crate::slots::{ReserveOutcome, RunMeterGuard, RunMeterMap, RunSlotMap, Semaphore, SemaphoreGuard, SlotMap};
+use crate::slots::{
+    CapLimits, ReserveOutcome, RunMeterGuard, RunMeterMap, RunSlotMap, Semaphore, SemaphoreGuard, SlotMap,
+};
 use crate::sni::{InspectDecision, TunnelInspector};
 use crate::socks5::socks5_connect;
 use crate::{MeterClass, counter_suffix, meter_class};
@@ -402,9 +404,18 @@ fn handle_authenticated(
         }
     };
 
-    let initial_used = cap.map_or(0, |_| state.store.bytes_used(run_id, meter));
-    if let Some(limit) = cap
-        && state.run_meters.current_total(run_id, meter, initial_used) >= limit
+    let limits = cap.map(|soft| {
+        if meter == MeterClass::Egress {
+            CapLimits::with_grace(soft, egress_hard_cap(soft, state.config.egress_overrun_percent))
+        } else {
+            CapLimits::strict(soft)
+        }
+    });
+
+    let initial_used = limits.map_or(0, |_| state.store.bytes_used(run_id, meter));
+    if let Some(lim) = limits
+        && (state.run_meters.current_total(run_id, meter, initial_used) >= lim.soft
+            || (meter == MeterClass::Egress && state.store.is_cap_tripped(run_id)))
     {
         state.record_event(&EgressEvent {
             run_id: run_id.to_owned(),
@@ -537,7 +548,7 @@ fn handle_authenticated(
         state,
         run_id,
         meter,
-        cap,
+        limits,
         &run_meter,
         inspector,
         &leftover,
@@ -547,7 +558,7 @@ fn handle_authenticated(
         upstream,
     );
 
-    flush_run_meter(state, run_id, meter, cap, &run_meter);
+    flush_run_meter(state, run_id, meter, limits, &run_meter);
 
     if let Some(reject_reason) = rejected_reason {
         state.record_event(&EgressEvent {
@@ -625,7 +636,7 @@ fn relay_streams(
     state: &ProxyState,
     run_id: &str,
     meter: MeterClass,
-    cap: Option<u64>,
+    limits: Option<CapLimits>,
     run_meter: &RunMeterGuard,
     inspector: Option<TunnelInspector>,
     initial_a2b: &[u8],
@@ -647,7 +658,7 @@ fn relay_streams(
                 state,
                 run_id,
                 meter,
-                cap,
+                limits,
                 run_meter,
                 inspector,
                 true,
@@ -663,7 +674,7 @@ fn relay_streams(
             state,
             run_id,
             meter,
-            cap,
+            limits,
             run_meter,
             None,
             false,
@@ -684,7 +695,7 @@ fn pump_direction(
     state: &ProxyState,
     run_id: &str,
     meter: MeterClass,
-    cap: Option<u64>,
+    limits: Option<CapLimits>,
     run_meter: &RunMeterGuard,
     mut inspector: Option<TunnelInspector>,
     is_a2b: bool,
@@ -700,7 +711,8 @@ fn pump_direction(
 
     if !initial.is_empty() {
         shared.touch();
-        if !forward_chunk(shared, state, run_id, meter, cap, run_meter, &mut inspector, direction, &mut dst, initial) {
+        if !forward_chunk(shared, state, run_id, meter, limits, run_meter, &mut inspector, direction, &mut dst, initial)
+        {
             close_both(shared, &src, &dst);
             return;
         }
@@ -720,7 +732,7 @@ fn pump_direction(
                     state,
                     run_id,
                     meter,
-                    cap,
+                    limits,
                     run_meter,
                     &mut inspector,
                     direction,
@@ -748,7 +760,7 @@ fn forward_chunk(
     state: &ProxyState,
     run_id: &str,
     meter: MeterClass,
-    cap: Option<u64>,
+    limits: Option<CapLimits>,
     run_meter: &RunMeterGuard,
     inspector: &mut Option<TunnelInspector>,
     direction: &str,
@@ -765,11 +777,11 @@ fn forward_chunk(
             InspectDecision::Allow => {
                 let buffered = insp.take_buffer();
                 *inspector = None;
-                return write_metered(state, run_id, meter, cap, run_meter, direction, dst, &buffered);
+                return write_metered(state, run_id, meter, limits, run_meter, direction, dst, &buffered);
             }
         }
     }
-    write_metered(state, run_id, meter, cap, run_meter, direction, dst, chunk)
+    write_metered(state, run_id, meter, limits, run_meter, direction, dst, chunk)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,14 +789,14 @@ fn write_metered(
     state: &ProxyState,
     run_id: &str,
     meter: MeterClass,
-    cap: Option<u64>,
+    limits: Option<CapLimits>,
     run_meter: &RunMeterGuard,
     direction: &str,
     dst: &mut TcpStream,
     data: &[u8],
 ) -> bool {
     let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    if !account_chunk(state, run_id, meter, cap, run_meter, len) {
+    if !account_chunk(state, run_id, meter, limits, run_meter, len) {
         return false;
     }
     if dst.write_all(data).is_err() {
@@ -804,11 +816,11 @@ fn account_chunk(
     state: &ProxyState,
     run_id: &str,
     meter: MeterClass,
-    cap: Option<u64>,
+    limits: Option<CapLimits>,
     run_meter: &RunMeterGuard,
     len: u64,
 ) -> bool {
-    match run_meter.reserve(len, cap, state.config.meter_flush_bytes) {
+    match run_meter.reserve(len, limits, state.config.meter_flush_bytes) {
         ReserveOutcome::Allowed => true,
         ReserveOutcome::Exceeded => {
             if meter == MeterClass::Egress {
@@ -816,10 +828,20 @@ fn account_chunk(
             }
             false
         }
-        ReserveOutcome::Flush(delta) => {
+        ReserveOutcome::Flush { delta, entered_grace } => {
+            if entered_grace && let Some(lim) = limits {
+                let safe_id = escape_host_for_log_bounded(run_id, 128);
+                log_line(
+                    LogLevel::Warn,
+                    &format!(
+                        "run {safe_id} reached egress soft cap ({} B); allowing up to {} B for in-flight transfer",
+                        lim.soft, lim.hard
+                    ),
+                );
+            }
             if let Ok(total) = state.store.incr_bytes(run_id, meter, delta) {
                 let observed = run_meter.finish_flush(delta, total);
-                if cap.is_some_and(|limit| observed > limit) {
+                if limits.is_some_and(|lim| observed > lim.hard) {
                     if meter == MeterClass::Egress {
                         state.store.trip_byte_cap(run_id);
                     }
@@ -829,13 +851,19 @@ fn account_chunk(
             } else {
                 run_meter.fail_flush(delta);
                 // Fail closed when a cap is enforced and Redis cannot confirm cumulative spend.
-                cap.is_none()
+                limits.is_none()
             }
         }
     }
 }
 
-fn flush_run_meter(state: &ProxyState, run_id: &str, meter: MeterClass, cap: Option<u64>, run_meter: &RunMeterGuard) {
+fn flush_run_meter(
+    state: &ProxyState,
+    run_id: &str,
+    meter: MeterClass,
+    limits: Option<CapLimits>,
+    run_meter: &RunMeterGuard,
+) {
     let delta = run_meter.take_unflushed();
     if delta == 0 {
         return;
@@ -843,7 +871,7 @@ fn flush_run_meter(state: &ProxyState, run_id: &str, meter: MeterClass, cap: Opt
     match state.store.incr_bytes(run_id, meter, delta) {
         Ok(total) => {
             let observed = run_meter.finish_flush(delta, total);
-            if meter == MeterClass::Egress && cap.is_some_and(|limit| observed > limit) {
+            if meter == MeterClass::Egress && limits.is_some_and(|lim| observed > lim.hard) {
                 state.store.trip_byte_cap(run_id);
             }
         }
